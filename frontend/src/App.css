@@ -50,7 +50,8 @@ label {
 }
 
 input,
-button {
+button,
+select {
   border: 1px solid #c5ced8;
   border-radius: 6px;
   padding: 8px;
@@ -534,6 +535,25 @@ button:disabled {
   background: #dc2626;
 }
 
+.userLocationMarker {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  background: #2563eb;
+  border: 3px solid #fff;
+  border-radius: 999px;
+  box-shadow: 0 0 0 6px rgba(37, 99, 235, 0.18), 0 4px 12px rgba(15, 23, 42, 0.35);
+}
+
+.userLocationMarker span {
+  width: 8px;
+  height: 8px;
+  background: #bfdbfe;
+  border-radius: 999px;
+}
+
 .routeInfo {
   max-height: 28vh;
   overflow: auto;
@@ -561,6 +581,221 @@ button:disabled {
   color: #16a34a;
   font-size: 13px;
   font-weight: 600;
+}
+
+.mockGuideControls {
+  display: grid;
+  gap: 10px;
+  margin: 10px 0 12px;
+  padding: 12px;
+  background: #f0fdfa;
+  border: 1px solid #99f6e4;
+  border-radius: 8px;
+}
+
+.mockGuideControls > div:first-child {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  color: #134e4a;
+}
+
+.mockGuideControls span {
+  color: #0f766e;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.mockGuideButtons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mockGuideButtons button {
+  min-height: 32px;
+  padding: 6px 10px;
+}
+
+.mockSpeedSelect {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+  justify-self: start;
+  color: #134e4a;
+}
+
+.mockSpeedSelect select {
+  min-width: 72px;
+  background: #fff;
+}
+
+.navigationCard {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 12px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+}
+
+.navigationHeader,
+.navigationMetrics,
+.navigationControls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.navigationHeader {
+  justify-content: space-between;
+  color: #475569;
+  font-size: 13px;
+}
+
+.navigationHeader strong {
+  color: #0f172a;
+}
+
+.navigationCard h3 {
+  font-size: 20px;
+  line-height: 1.25;
+}
+
+.navigationCard p {
+  margin: 0;
+}
+
+.navigationMetrics span {
+  padding: 4px 8px;
+  color: #334155;
+  font-size: 13px;
+  font-weight: 600;
+  background: #e2e8f0;
+  border-radius: 999px;
+}
+
+.navigationWarning {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  color: #7c2d12;
+  background: #fff7ed;
+  border: 1px solid #fdba74;
+  border-radius: 8px;
+}
+
+.navigationWarning button {
+  justify-self: start;
+  background: #ea580c;
+}
+
+.navigationError {
+  color: #b91c1c !important;
+  font-weight: 600;
+}
+
+.navigationControls button {
+  min-height: 34px;
+  padding: 6px 10px;
+}
+
+.guideModeRow,
+.guideCardActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.activeGuideButton {
+  background: #0f766e;
+}
+
+.guideEmpty {
+  padding: 8px 10px;
+  color: #475569 !important;
+  font-size: 13px;
+  background: #ecfdf5;
+  border: 1px solid #bbf7d0;
+  border-radius: 8px;
+}
+
+.guideCard {
+  display: grid;
+  grid-template-columns: 92px 1fr;
+  gap: 10px;
+  padding: 10px;
+  background: #fff;
+  border: 1px solid #99f6e4;
+  border-left: 4px solid #0f766e;
+  border-radius: 8px;
+}
+
+.guideCard.collapsed {
+  grid-template-columns: 1fr;
+}
+
+.guideCard img {
+  width: 92px;
+  height: 92px;
+  object-fit: cover;
+  background: #e2e8f0;
+  border-radius: 6px;
+}
+
+.guideCardBody {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.guideCardHeader {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  justify-content: space-between;
+  color: #64748b;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.guideCard h4 {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-size: 16px;
+  line-height: 1.25;
+}
+
+.guideCard p {
+  color: #334155;
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.guideFact {
+  padding: 8px;
+  background: #f0fdfa;
+  border-radius: 6px;
+}
+
+.guideCardActions {
+  justify-content: flex-end;
+}
+
+.guideCardActions button {
+  min-height: 30px;
+  padding: 5px 9px;
+}
+
+.secondaryButton {
+  color: #334155;
+  background: #fff;
 }
 
 .routeStopList {
@@ -703,6 +938,54 @@ body.printRoute .routeStopList li {
 
   .map {
     min-height: 50vh;
+  }
+
+  .mapPanel {
+    grid-template-rows: minmax(380px, 52vh) auto;
+  }
+
+  .routeInfo {
+    max-height: none;
+  }
+
+  .navigationCard {
+    position: sticky;
+    bottom: 0;
+    z-index: 500;
+    margin-right: -4px;
+    margin-left: -4px;
+    box-shadow: 0 -8px 24px rgba(15, 23, 42, 0.14);
+  }
+
+  .navigationControls {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .navigationControls .secondaryButton {
+    grid-column: 1 / -1;
+  }
+
+  .guideModeRow {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .guideCard {
+    grid-template-columns: 76px 1fr;
+  }
+
+  .guideCard img {
+    width: 76px;
+    height: 84px;
+  }
+
+  .guideCardActions {
+    justify-content: stretch;
+  }
+
+  .guideCardActions button {
+    flex: 1;
   }
 }
 
