@@ -13,6 +13,23 @@ npm run dev:frontend
 Frontend: http://127.0.0.1:5173  
 Backend: http://127.0.0.1:8010
 
+## Immersive Guide lokal testen
+
+Der immersive Guide kann ohne echte GPS-Bewegung im Mock-Modus getestet werden:
+
+```bash
+npm.cmd run dev:backend
+npm.cmd run dev:frontend
+```
+
+Dann im Browser oeffnen:
+
+```text
+http://localhost:5173/?mockGuide=1
+```
+
+Im Mock-Modus erscheint in der Route-Ansicht ein Testbereich. Dort kannst du `Start mock navigation` klicken, die Geschwindigkeit auf `1x`, `2x` oder `5x` setzen, einzelne Positionen mit `Step` durchlaufen oder mit `Jump to next POI` direkt zum naechsten Demo-Ort springen. Der simulierte Standort bewegt sich entlang einer Berlin-Route, der normale Standortdialog des Browsers wird nicht benoetigt, und die Guide-Karten erscheinen, sobald die simulierte Position nahe genug an passenden POIs ist.
+
 ## Tests und Build
 
 ```bash

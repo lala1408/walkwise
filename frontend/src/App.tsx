@@ -1,8 +1,28 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import L from "leaflet";
-import { MapContainer, Marker, Polyline, Popup, TileLayer, useMap } from "react-leaflet";
+import { Circle, MapContainer, Marker, Polyline, Popup, TileLayer, useMap } from "react-leaflet";
 import { geocodeAddress, getPois, planRoute, searchCities } from "./api";
-import type { AddressSuggestion, CitySuggestion, PlanResult, Poi, PoiEnhancement, RoutePreference } from "./types";
+import { markPOIAsSeen, selectGuidePOI } from "./guide";
+import {
+  MOCK_GUIDE_CITY,
+  MOCK_GUIDE_PLAN,
+  MOCK_GUIDE_POIS,
+  MOCK_GUIDE_SPEEDS,
+  mockGuideEnabledFromUrl,
+  mockUserLocationAt,
+  nextMockPoiPositionIndex,
+  nextMockPositionIndex
+} from "./mock-guide";
+import {
+  POOR_ACCURACY_THRESHOLD_METERS,
+  WAYPOINT_REACHED_THRESHOLD_METERS,
+  estimateRemainingDurationMinutes,
+  formatDistance,
+  routeProgress
+} from "./navigation";
+import type { AddressSuggestion, CitySuggestion, ImmersiveInfoCard, PlanResult, Poi, PoiEnhancement, RoutePreference, SeenPOI } from "./types";
+import type { Coordinate, UserLocation } from "./navigation";
+import type { MockGuideSpeed } from "./mock-guide";
 import "./App.css";
 
 const CITY_DEFAULT = "Berlin";
@@ -35,8 +55,13 @@ const mutedBluePoiIcon = createPoiIcon("blue", "muted");
 const greenPoiIcon = createPoiIcon("green");
 const startIcon = createEndpointIcon("S", "start");
 const endIcon = createEndpointIcon("E", "end");
+const userLocationIcon = createUserLocationIcon();
 
 type LatLon = { lat: number; lon: number };
+type OffRouteStatus = {
+  isOffRoute: boolean;
+  distanceMeters: number;
+};
 type SharedRouteState = {
   city: string;
   selectedCity: CitySuggestion | null;
@@ -151,6 +176,29 @@ export default function App() {
   const [useLlmEnhancement, setUseLlmEnhancement] = useState(() => Boolean(readStoredLlmToken()));
   const [poiEnhancement, setPoiEnhancement] = useState<PoiEnhancement>("open-data");
   const [llmNotice, setLlmNotice] = useState("");
+  const [isNavigating, setIsNavigating] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
+  const [currentUserLocation, setCurrentUserLocation] = useState<UserLocation | null>(null);
+  const [currentInstructionIndex, setCurrentInstructionIndex] = useState(0);
+  const [currentWaypointIndex, setCurrentWaypointIndex] = useState(0);
+  const [remainingDistance, setRemainingDistance] = useState(0);
+  const [remainingDuration, setRemainingDuration] = useState(0);
+  const [offRouteStatus, setOffRouteStatus] = useState<OffRouteStatus>({ isOffRoute: false, distanceMeters: 0 });
+  const [locationAccuracy, setLocationAccuracy] = useState<number | null>(null);
+  const [navigationError, setNavigationError] = useState("");
+  const [recenterRequest, setRecenterRequest] = useState(0);
+  const [guideModeEnabled, setGuideModeEnabled] = useState(false);
+  const [currentNearbyPOI, setCurrentNearbyPOI] = useState<ImmersiveInfoCard | null>(null);
+  const [seenPOIs, setSeenPOIs] = useState<SeenPOI[]>([]);
+  const [skippedPOIs, setSkippedPOIs] = useState<Set<string>>(new Set());
+  const [savedPOIs, setSavedPOIs] = useState<Set<string>>(new Set());
+  const [lastInfoCardShownAt, setLastInfoCardShownAt] = useState(0);
+  const [infoCardExpanded, setInfoCardExpanded] = useState(true);
+  const [mockGuideAvailable] = useState(mockGuideEnabledFromUrl);
+  const [mockNavigationActive, setMockNavigationActive] = useState(false);
+  const [mockPositionIndex, setMockPositionIndex] = useState(0);
+  const [mockSpeed, setMockSpeed] = useState<MockGuideSpeed>(1);
+  const watchIdRef = useRef<number | null>(null);
 
   const selectedPois = useMemo(() => pois.filter((p) => selectedIds.has(p.id)), [pois, selectedIds]);
   const routeIndexByPoiId = useMemo(() => {
@@ -160,6 +208,80 @@ export default function App() {
   }, [plan]);
   const activePoi = useMemo(() => pois.find((poi) => poi.id === activePoiId) ?? null, [activePoiId, pois]);
   const mapCenter: [number, number] = selectedCityCenter(selectedCity) ?? [52.52, 13.405];
+  const routeCoordinates = useMemo<Coordinate[]>(
+    () => plan?.polyline.map(([lat, lon]) => ({ lat, lon })) ?? [],
+    [plan]
+  );
+  const routeWaypoints = useMemo<Coordinate[]>(
+    () => plan?.ordered_stops.map((stop) => stop.poi.location) ?? [],
+    [plan]
+  );
+  const routePois = useMemo(() => plan?.ordered_stops.map((stop) => stop.poi) ?? [], [plan]);
+  const guidePois = useMemo(() => uniquePois([...routePois, ...pois]), [pois, routePois]);
+  const currentStop = plan?.ordered_stops[currentWaypointIndex] ?? null;
+  const nextStop = plan?.ordered_stops[currentWaypointIndex + 1] ?? null;
+  const currentInstruction = buildNavigationInstruction(currentUserLocation, currentStop, nextStop);
+  const handleLocationUpdate = useCallback(
+    (location: UserLocation) => {
+      setCurrentUserLocation(location);
+      setLocationAccuracy(location.accuracy);
+      setNavigationError(
+        location.accuracy > POOR_ACCURACY_THRESHOLD_METERS
+          ? "GPS-Signal zu ungenau. Geh ein paar Schritte ins Freie oder warte kurz auf besseren Empfang."
+          : ""
+      );
+
+      if (!routeCoordinates.length) return;
+      const progress = routeProgress(location, routeCoordinates, routeWaypoints, currentWaypointIndex);
+      setRemainingDistance(progress.remainingDistanceMeters);
+      setRemainingDuration(estimateRemainingDurationMinutes(progress.remainingDistanceMeters));
+      setOffRouteStatus({
+        isOffRoute: progress.offRoute,
+        distanceMeters: progress.nearestRouteDistanceMeters
+      });
+
+      if (
+        progress.distanceToNextWaypointMeters !== null &&
+        progress.distanceToNextWaypointMeters <= WAYPOINT_REACHED_THRESHOLD_METERS
+      ) {
+        setCurrentWaypointIndex((index) => Math.min(index + 1, routeWaypoints.length));
+        setCurrentInstructionIndex((index) => Math.min(index + 1, routeWaypoints.length));
+      }
+
+      if (!guideModeEnabled) return;
+      const guideCard = selectGuidePOI({
+        location,
+        pois: guidePois,
+        route: routeCoordinates,
+        routePois,
+        currentWaypointIndex,
+        seenPOIs,
+        skippedPOIs,
+        currentCard: currentNearbyPOI,
+        lastInfoCardShownAt,
+        cityName: city
+      });
+      if (!guideCard) return;
+
+      setCurrentNearbyPOI(guideCard);
+      setLastInfoCardShownAt(guideCard.shownAt);
+      setSeenPOIs((prev) => markPOIAsSeen(prev, guideCard.poi.id, guideCard.shownAt));
+      setInfoCardExpanded(true);
+    },
+    [
+      city,
+      currentNearbyPOI,
+      currentWaypointIndex,
+      guideModeEnabled,
+      guidePois,
+      lastInfoCardShownAt,
+      routeCoordinates,
+      routePois,
+      routeWaypoints,
+      seenPOIs,
+      skippedPOIs
+    ]
+  );
 
   useEffect(() => {
     const sharedRoute = readSharedRouteState();
@@ -279,6 +401,61 @@ export default function App() {
     [searchAddressesForField, manualPoiText, selectedManualPoiLabel]
   );
 
+  useEffect(() => {
+    if (!isNavigating || isPaused || mockNavigationActive) {
+      if (watchIdRef.current !== null) {
+        navigator.geolocation.clearWatch(watchIdRef.current);
+        watchIdRef.current = null;
+      }
+      return;
+    }
+
+    watchIdRef.current = navigator.geolocation.watchPosition(
+      (position) => {
+        handleLocationUpdate({
+          lat: position.coords.latitude,
+          lon: position.coords.longitude,
+          accuracy: position.coords.accuracy
+        });
+      },
+      (geoError) => {
+        setNavigationError(geolocationErrorMessage(geoError));
+      },
+      {
+        enableHighAccuracy: true,
+        maximumAge: 3000,
+        timeout: 12000
+      }
+    );
+
+    return () => {
+      if (watchIdRef.current !== null) {
+        navigator.geolocation.clearWatch(watchIdRef.current);
+        watchIdRef.current = null;
+      }
+    };
+  }, [handleLocationUpdate, isNavigating, isPaused, mockNavigationActive]);
+
+  useEffect(() => {
+    if (!mockNavigationActive || isPaused) return;
+
+    const handle = window.setInterval(() => {
+      setMockPositionIndex((index) => {
+        const nextIndex = nextMockPositionIndex(index, mockSpeed);
+        handleLocationUpdate(mockUserLocationAt(nextIndex));
+        if (nextIndex >= MOCK_GUIDE_PLAN.polyline.length - 1) setIsPaused(true);
+        return nextIndex;
+      });
+    }, 1600);
+
+    return () => window.clearInterval(handle);
+  }, [handleLocationUpdate, isPaused, mockNavigationActive, mockSpeed]);
+
+  useEffect(() => {
+    if (plan) return;
+    stopNavigation();
+  }, [plan]);
+
   function updateLlmToken(value: string) {
     setLlmToken(value);
     try {
@@ -382,6 +559,7 @@ export default function App() {
 
   async function generateRoute() {
     setError("");
+    stopNavigation();
     if (!selectedPois.length) {
       setError("Bitte mindestens eine Sehenswürdigkeit auswählen.");
       return;
@@ -524,6 +702,233 @@ export default function App() {
       return;
     }
     window.open(buildGoogleMapsUrl(plan, routeStart, routeEnd), "_blank", "noopener,noreferrer");
+  }
+
+  function startNavigation() {
+    if (!plan) {
+      setError("Bitte zuerst eine Route planen.");
+      return;
+    }
+    if (!("geolocation" in navigator)) {
+      setNavigationError("Dein Browser unterstützt keine Standortbestimmung.");
+      return;
+    }
+    setError("");
+    setNavigationError("");
+    setIsNavigating(true);
+    setIsPaused(false);
+    setCurrentInstructionIndex(0);
+    setCurrentWaypointIndex(0);
+    setRemainingDistance(plan.totals.distance_km * 1000);
+    setRemainingDuration(plan.totals.walk_minutes);
+    setOffRouteStatus({ isOffRoute: false, distanceMeters: 0 });
+    setCurrentNearbyPOI(null);
+    setSeenPOIs([]);
+    setSkippedPOIs(new Set());
+    setLastInfoCardShownAt(0);
+    setInfoCardExpanded(true);
+  }
+
+  function startMockNavigation() {
+    setCity(MOCK_GUIDE_CITY.name);
+    setSelectedCity(MOCK_GUIDE_CITY);
+    setPois(MOCK_GUIDE_POIS);
+    setSelectedIds(new Set(MOCK_GUIDE_POIS.map((poi) => poi.id)));
+    setPlan(MOCK_GUIDE_PLAN);
+    setRouteStart(MOCK_GUIDE_POIS[0].location);
+    setRouteEnd(MOCK_GUIDE_POIS[MOCK_GUIDE_POIS.length - 1].location);
+    setError("");
+    setNavigationError("");
+    setIsNavigating(true);
+    setMockNavigationActive(true);
+    setIsPaused(false);
+    setGuideModeEnabled(true);
+    setCurrentInstructionIndex(0);
+    setCurrentWaypointIndex(0);
+    setRemainingDistance(MOCK_GUIDE_PLAN.totals.distance_km * 1000);
+    setRemainingDuration(MOCK_GUIDE_PLAN.totals.walk_minutes);
+    setOffRouteStatus({ isOffRoute: false, distanceMeters: 0 });
+    setCurrentNearbyPOI(null);
+    setSeenPOIs([]);
+    setSkippedPOIs(new Set());
+    setSavedPOIs(new Set());
+    setLastInfoCardShownAt(0);
+    setInfoCardExpanded(true);
+    setMockPositionIndex(0);
+    const firstLocation = mockUserLocationAt(0);
+    handleLocationUpdate(firstLocation);
+    setRecenterRequest((value) => value + 1);
+  }
+
+  function stopNavigation() {
+    if (watchIdRef.current !== null && "geolocation" in navigator) {
+      navigator.geolocation.clearWatch(watchIdRef.current);
+      watchIdRef.current = null;
+    }
+    setIsNavigating(false);
+    setIsPaused(false);
+    setCurrentUserLocation(null);
+    setCurrentInstructionIndex(0);
+    setCurrentWaypointIndex(0);
+    setRemainingDistance(0);
+    setRemainingDuration(0);
+    setOffRouteStatus({ isOffRoute: false, distanceMeters: 0 });
+    setLocationAccuracy(null);
+    setNavigationError("");
+    setGuideModeEnabled(false);
+    setCurrentNearbyPOI(null);
+    setSeenPOIs([]);
+    setSkippedPOIs(new Set());
+    setLastInfoCardShownAt(0);
+    setInfoCardExpanded(true);
+    setMockNavigationActive(false);
+    setMockPositionIndex(0);
+  }
+
+  function togglePauseNavigation() {
+    setIsPaused((paused) => !paused);
+  }
+
+  function stepMockNavigation() {
+    if (!mockNavigationActive) startMockNavigation();
+    setIsPaused(true);
+    setMockPositionIndex((index) => {
+      const nextIndex = nextMockPositionIndex(index, 1);
+      handleLocationUpdate(mockUserLocationAt(nextIndex));
+      return nextIndex;
+    });
+  }
+
+  function jumpToNextMockPoi() {
+    if (!mockNavigationActive) startMockNavigation();
+    setIsPaused(true);
+    setMockPositionIndex((index) => {
+      const nextIndex = nextMockPoiPositionIndex(index);
+      handleLocationUpdate(mockUserLocationAt(nextIndex));
+      setRecenterRequest((value) => value + 1);
+      return nextIndex;
+    });
+  }
+
+  function resetMockDemo() {
+    setMockNavigationActive(false);
+    setMockPositionIndex(0);
+    setIsPaused(false);
+    setGuideModeEnabled(false);
+    setCurrentNearbyPOI(null);
+    setSeenPOIs([]);
+    setSkippedPOIs(new Set());
+    setSavedPOIs(new Set());
+    setLastInfoCardShownAt(0);
+    setInfoCardExpanded(true);
+    setCurrentUserLocation(null);
+    setLocationAccuracy(null);
+    setNavigationError("");
+    setPlan(null);
+  }
+
+  function recenterOnUser() {
+    if (!currentUserLocation) {
+      setNavigationError("Noch kein Standortsignal verfügbar.");
+      return;
+    }
+    setRecenterRequest((value) => value + 1);
+  }
+
+  function toggleGuideMode() {
+    if (guideModeEnabled) {
+      setGuideModeEnabled(false);
+      setCurrentNearbyPOI(null);
+      return;
+    }
+    setGuideModeEnabled(true);
+    if (currentUserLocation) showNextGuideCard(true);
+  }
+
+  function showNextGuideCard(force = false, skippedOverride = skippedPOIs) {
+    if (!currentUserLocation) {
+      setNavigationError("Guide mode startet, sobald dein Standort verfügbar ist.");
+      return;
+    }
+
+    const guideCard = selectGuidePOI({
+      location: currentUserLocation,
+      pois: guidePois,
+      route: routeCoordinates,
+      routePois,
+      currentWaypointIndex,
+      seenPOIs,
+      skippedPOIs: skippedOverride,
+      currentCard: force ? null : currentNearbyPOI,
+      lastInfoCardShownAt: force ? 0 : lastInfoCardShownAt,
+      cityName: city,
+      force
+    });
+
+    if (!guideCard) {
+      if (force) setCurrentNearbyPOI(null);
+      return;
+    }
+
+    setCurrentNearbyPOI(guideCard);
+    setLastInfoCardShownAt(guideCard.shownAt);
+    setSeenPOIs((prev) => markPOIAsSeen(prev, guideCard.poi.id, guideCard.shownAt));
+    setInfoCardExpanded(true);
+  }
+
+  function skipGuideCard() {
+    if (!currentNearbyPOI) return;
+    const nextSkipped = new Set(skippedPOIs).add(currentNearbyPOI.poi.id);
+    setSkippedPOIs(nextSkipped);
+    setCurrentNearbyPOI(null);
+    showNextGuideCard(true, nextSkipped);
+  }
+
+  function toggleSaveGuideCard() {
+    if (!currentNearbyPOI) return;
+    setSavedPOIs((prev) => {
+      const next = new Set(prev);
+      if (next.has(currentNearbyPOI.poi.id)) next.delete(currentNearbyPOI.poi.id);
+      else next.add(currentNearbyPOI.poi.id);
+      return next;
+    });
+  }
+
+  async function recalculateFromCurrentLocation() {
+    if (!plan || !currentUserLocation) {
+      setNavigationError("Für die Neuberechnung brauche ich zuerst deinen aktuellen Standort.");
+      return;
+    }
+
+    const remainingPois = plan.ordered_stops.slice(Math.min(currentWaypointIndex, plan.ordered_stops.length)).map((stop) => stop.poi);
+    if (!remainingPois.length) {
+      setNavigationError("Du bist bereits am letzten Stopp angekommen.");
+      return;
+    }
+
+    setIsPlanning(true);
+    setNavigationError("");
+    try {
+      const result = await planRoute({
+        city,
+        start: currentUserLocation,
+        end: routeEnd ?? undefined,
+        route_preference: "manual",
+        selected_pois: remainingPois
+      });
+      setRouteStart({ lat: currentUserLocation.lat, lon: currentUserLocation.lon });
+      setPlan(result);
+      setCurrentInstructionIndex(0);
+      setCurrentWaypointIndex(0);
+      setOffRouteStatus({ isOffRoute: false, distanceMeters: 0 });
+      setRemainingDistance(result.totals.distance_km * 1000);
+      setRemainingDuration(result.totals.walk_minutes);
+      setRecenterRequest((value) => value + 1);
+    } catch {
+      setNavigationError("Route konnte von deinem aktuellen Standort nicht neu berechnet werden.");
+    } finally {
+      setIsPlanning(false);
+    }
   }
 
   return (
@@ -731,9 +1136,26 @@ export default function App() {
 
       <section className="mapPanel">
         <MapContainer center={mapCenter} zoom={13} className="map">
-          <MapViewSync activePoi={activePoi} city={selectedCity} pois={pois} plan={plan} />
+          <MapViewSync activePoi={activePoi} city={selectedCity} isNavigating={isNavigating} pois={pois} plan={plan} />
+          <RecenterOnLocation location={currentUserLocation} request={recenterRequest} />
           <TileLayer url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
           {plan?.polyline && <Polyline positions={plan.polyline} />}
+          {currentUserLocation && (
+            <>
+              <Circle
+                center={[currentUserLocation.lat, currentUserLocation.lon]}
+                pathOptions={{ color: "#2563eb", fillColor: "#60a5fa", fillOpacity: 0.12, weight: 1 }}
+                radius={currentUserLocation.accuracy}
+              />
+              <Marker icon={userLocationIcon} position={[currentUserLocation.lat, currentUserLocation.lon]}>
+                <Popup>
+                  Dein Standort
+                  <br />
+                  Genauigkeit: {Math.round(currentUserLocation.accuracy)} m
+                </Popup>
+              </Marker>
+            </>
+          )}
           {pois.map((poi) => (
             <Marker
               key={poi.id}
@@ -761,6 +1183,21 @@ export default function App() {
         </MapContainer>
         <div className="routeInfo">
           <h2>Route</h2>
+          {mockGuideAvailable && (
+            <MockGuideControls
+              isActive={mockNavigationActive}
+              isPaused={isPaused}
+              onJumpToNextPoi={jumpToNextMockPoi}
+              onPauseToggle={togglePauseNavigation}
+              onReset={resetMockDemo}
+              onSpeedChange={setMockSpeed}
+              onStart={startMockNavigation}
+              onStep={stepMockNavigation}
+              positionIndex={mockPositionIndex}
+              speed={mockSpeed}
+              totalPositions={MOCK_GUIDE_PLAN.polyline.length}
+            />
+          )}
           {!plan && <p>Noch keine Route berechnet.</p>}
           {plan && (
             <>
@@ -769,6 +1206,9 @@ export default function App() {
                 {plan.totals.distance_km} km | {plan.totals.walk_minutes} min Gehzeit
               </p>
               <div className="routeActions">
+                <button type="button" onClick={startNavigation} disabled={isNavigating}>
+                  Start navigation
+                </button>
                 <button type="button" onClick={shareRoute}>
                   Link teilen
                 </button>
@@ -780,6 +1220,34 @@ export default function App() {
                 </button>
                 {shareFeedback && <span>{shareFeedback}</span>}
               </div>
+              {navigationError && !isNavigating && <p className="navigationError">{navigationError}</p>}
+              {isNavigating && (
+                <NavigationPanel
+                  currentInstruction={currentInstruction}
+                  currentInstructionIndex={currentInstructionIndex}
+                  currentStopName={currentStop?.poi.name ?? "Ziel erreicht"}
+                  currentWaypointIndex={currentWaypointIndex}
+                  guideModeEnabled={guideModeEnabled}
+                  guideCard={currentNearbyPOI}
+                  infoCardExpanded={infoCardExpanded}
+                  isPaused={isPaused}
+                  isSaved={currentNearbyPOI ? savedPOIs.has(currentNearbyPOI.poi.id) : false}
+                  locationAccuracy={locationAccuracy}
+                  navigationError={navigationError}
+                  offRouteStatus={offRouteStatus}
+                  onGuideToggle={toggleGuideMode}
+                  onInfoCollapseToggle={() => setInfoCardExpanded((expanded) => !expanded)}
+                  onPauseToggle={togglePauseNavigation}
+                  onRecalculate={() => void recalculateFromCurrentLocation()}
+                  onRecenter={recenterOnUser}
+                  onSaveGuideCard={toggleSaveGuideCard}
+                  onSkipGuideCard={skipGuideCard}
+                  onStop={stopNavigation}
+                  remainingDistance={remainingDistance}
+                  remainingDuration={remainingDuration}
+                  totalWaypoints={plan.ordered_stops.length}
+                />
+              )}
               <ol className="routeStopList">
                 {plan.ordered_stops.map((stop, index) => (
                   <li
@@ -854,20 +1322,245 @@ function AddressSuggestions({
   );
 }
 
+function MockGuideControls({
+  isActive,
+  isPaused,
+  onJumpToNextPoi,
+  onPauseToggle,
+  onReset,
+  onSpeedChange,
+  onStart,
+  onStep,
+  positionIndex,
+  speed,
+  totalPositions
+}: {
+  isActive: boolean;
+  isPaused: boolean;
+  onJumpToNextPoi: () => void;
+  onPauseToggle: () => void;
+  onReset: () => void;
+  onSpeedChange: (speed: MockGuideSpeed) => void;
+  onStart: () => void;
+  onStep: () => void;
+  positionIndex: number;
+  speed: MockGuideSpeed;
+  totalPositions: number;
+}) {
+  return (
+    <div className="mockGuideControls">
+      <div>
+        <strong>Mock guide mode</strong>
+        <span>
+          Position {Math.min(positionIndex + 1, totalPositions)} of {totalPositions}
+        </span>
+      </div>
+      <div className="mockGuideButtons">
+        <button type="button" onClick={onStart}>
+          Start mock navigation
+        </button>
+        <button type="button" onClick={onPauseToggle} disabled={!isActive}>
+          {isPaused ? "Resume mock" : "Pause mock"}
+        </button>
+        <button type="button" onClick={onStep}>
+          Step
+        </button>
+        <button type="button" onClick={onJumpToNextPoi}>
+          Jump to next POI
+        </button>
+        <button type="button" className="secondaryButton" onClick={onReset}>
+          Reset demo
+        </button>
+      </div>
+      <label className="mockSpeedSelect">
+        Speed
+        <select value={speed} onChange={(event) => onSpeedChange(Number(event.target.value) as MockGuideSpeed)}>
+          {MOCK_GUIDE_SPEEDS.map((value) => (
+            <option key={value} value={value}>
+              {value}x
+            </option>
+          ))}
+        </select>
+      </label>
+    </div>
+  );
+}
+
+function NavigationPanel({
+  currentInstruction,
+  currentInstructionIndex,
+  currentStopName,
+  currentWaypointIndex,
+  guideModeEnabled,
+  guideCard,
+  infoCardExpanded,
+  isPaused,
+  isSaved,
+  locationAccuracy,
+  navigationError,
+  offRouteStatus,
+  onGuideToggle,
+  onInfoCollapseToggle,
+  onPauseToggle,
+  onRecalculate,
+  onRecenter,
+  onSaveGuideCard,
+  onSkipGuideCard,
+  onStop,
+  remainingDistance,
+  remainingDuration,
+  totalWaypoints
+}: {
+  currentInstruction: string;
+  currentInstructionIndex: number;
+  currentStopName: string;
+  currentWaypointIndex: number;
+  guideModeEnabled: boolean;
+  guideCard: ImmersiveInfoCard | null;
+  infoCardExpanded: boolean;
+  isPaused: boolean;
+  isSaved: boolean;
+  locationAccuracy: number | null;
+  navigationError: string;
+  offRouteStatus: OffRouteStatus;
+  onGuideToggle: () => void;
+  onInfoCollapseToggle: () => void;
+  onPauseToggle: () => void;
+  onRecalculate: () => void;
+  onRecenter: () => void;
+  onSaveGuideCard: () => void;
+  onSkipGuideCard: () => void;
+  onStop: () => void;
+  remainingDistance: number;
+  remainingDuration: number;
+  totalWaypoints: number;
+}) {
+  const completed = Math.min(currentWaypointIndex + 1, totalWaypoints);
+  return (
+    <div className="navigationCard">
+      <div className="navigationHeader">
+        <span>Schritt {Math.min(currentInstructionIndex + 1, totalWaypoints)}</span>
+        <strong>
+          Stop {completed} of {totalWaypoints}
+        </strong>
+      </div>
+      <h3>{currentInstruction}</h3>
+      <p>Nächster Stopp: {currentStopName}</p>
+      <div className="navigationMetrics">
+        <span>{formatDistance(remainingDistance)} verbleibend</span>
+        <span>{remainingDuration} min</span>
+        {locationAccuracy !== null && <span>GPS ±{Math.round(locationAccuracy)} m</span>}
+      </div>
+      <div className="guideModeRow">
+        <button type="button" className={guideModeEnabled ? "activeGuideButton" : "secondaryButton"} onClick={onGuideToggle}>
+          {guideModeEnabled ? "Immersive guide on" : "Immersive guide"}
+        </button>
+        {guideModeEnabled && guideCard && (
+          <button type="button" className="secondaryButton" onClick={onInfoCollapseToggle}>
+            {infoCardExpanded ? "Collapse info" : "Expand info"}
+          </button>
+        )}
+      </div>
+      {guideModeEnabled && (
+        guideCard ? (
+          <ImmersiveGuideCard
+            card={guideCard}
+            expanded={infoCardExpanded}
+            isSaved={isSaved}
+            onSave={onSaveGuideCard}
+            onSkip={onSkipGuideCard}
+          />
+        ) : (
+          <p className="guideEmpty">Guide mode is listening for nearby sights along your route.</p>
+        )
+      )}
+      {offRouteStatus.isOffRoute && (
+        <div className="navigationWarning">
+          <strong>You seem to be off route.</strong>
+          <span>{formatDistance(offRouteStatus.distanceMeters)} von der geplanten Route entfernt.</span>
+          <button type="button" onClick={onRecalculate}>
+            Recalculate route from my location
+          </button>
+        </div>
+      )}
+      {navigationError && <p className="navigationError">{navigationError}</p>}
+      <div className="navigationControls">
+        <button type="button" onClick={onPauseToggle}>
+          {isPaused ? "Resume navigation" : "Pause navigation"}
+        </button>
+        <button type="button" onClick={onRecenter}>
+          Recenter
+        </button>
+        <button type="button" className="secondaryButton" onClick={onStop}>
+          Stop navigation
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function ImmersiveGuideCard({
+  card,
+  expanded,
+  isSaved,
+  onSave,
+  onSkip
+}: {
+  card: ImmersiveInfoCard;
+  expanded: boolean;
+  isSaved: boolean;
+  onSave: () => void;
+  onSkip: () => void;
+}) {
+  return (
+    <article className={expanded ? "guideCard" : "guideCard collapsed"}>
+      {expanded && card.imageUrl && <img src={card.imageUrl} alt="" loading="lazy" />}
+      <div className="guideCardBody">
+        <div className="guideCardHeader">
+          <span className="categoryBadge">{formatCategory(card.category)}</span>
+          <span>{formatDistance(card.distanceMeters)} away</span>
+        </div>
+        <h4>{card.title}</h4>
+        {expanded && (
+          <>
+            <p>{card.description}</p>
+            {card.funFact && (
+              <p className="guideFact">
+                <strong>Did you know?</strong> {card.funFact}
+              </p>
+            )}
+          </>
+        )}
+        <div className="guideCardActions">
+          <button type="button" className="secondaryButton" onClick={onSkip}>
+            Skip
+          </button>
+          <button type="button" className={isSaved ? "activeGuideButton" : "secondaryButton"} onClick={onSave}>
+            {isSaved ? "Saved" : "Save"}
+          </button>
+        </div>
+      </div>
+    </article>
+  );
+}
+
 function MapViewSync({
   activePoi,
   city,
+  isNavigating,
   pois,
   plan
 }: {
   activePoi: Poi | null;
   city: CitySuggestion | null;
+  isNavigating: boolean;
   pois: Poi[];
   plan: PlanResult | null;
 }) {
   const map = useMap();
 
   useEffect(() => {
+    if (isNavigating) return;
     if (plan?.polyline.length) {
       map.fitBounds(plan.polyline, { padding: [36, 36], maxZoom: 15 });
       return;
@@ -878,12 +1571,23 @@ function MapViewSync({
       return;
     }
     if (city) map.setView([city.location.lat, city.location.lon], 13);
-  }, [city, map, plan, pois]);
+  }, [city, isNavigating, map, plan, pois]);
 
   useEffect(() => {
     if (!activePoi) return;
     map.setView([activePoi.location.lat, activePoi.location.lon], Math.max(map.getZoom(), 15), { animate: true });
   }, [activePoi, map]);
+
+  return null;
+}
+
+function RecenterOnLocation({ location, request }: { location: UserLocation | null; request: number }) {
+  const map = useMap();
+
+  useEffect(() => {
+    if (!location || request === 0) return;
+    map.setView([location.lat, location.lon], Math.max(map.getZoom(), 17), { animate: true });
+  }, [location, map, request]);
 
   return null;
 }
@@ -918,6 +1622,16 @@ function createEndpointIcon(label: string, kind: "start" | "end") {
   });
 }
 
+function createUserLocationIcon() {
+  return L.divIcon({
+    className: "",
+    html: `<span class="userLocationMarker"><span></span></span>`,
+    iconSize: [24, 24],
+    iconAnchor: [12, 12],
+    popupAnchor: [0, -14]
+  });
+}
+
 function routeEndpoint(plan: PlanResult, explicitPoint: LatLon | null, kind: "start" | "end"): [number, number] | null {
   if (explicitPoint) return [explicitPoint.lat, explicitPoint.lon];
   if (kind === "start") {
@@ -926,6 +1640,25 @@ function routeEndpoint(plan: PlanResult, explicitPoint: LatLon | null, kind: "st
   }
   const last = plan.ordered_stops[plan.ordered_stops.length - 1]?.poi.location;
   return last ? [last.lat, last.lon] : null;
+}
+
+function buildNavigationInstruction(location: UserLocation | null, currentStop: PlanResult["ordered_stops"][number] | null, nextStop: PlanResult["ordered_stops"][number] | null): string {
+  if (!currentStop) return "Arrive at your final stop";
+  if (!location) return `Head toward ${currentStop.poi.name}`;
+
+  const metersToStop = routeProgress(location, [location, currentStop.poi.location], [currentStop.poi.location], 0).distanceToNextWaypointMeters ?? 0;
+  if (metersToStop <= WAYPOINT_REACHED_THRESHOLD_METERS) {
+    return nextStop ? `Arrive at ${currentStop.poi.name}, then continue to ${nextStop.poi.name}` : `Arrive at ${currentStop.poi.name}`;
+  }
+  if (metersToStop < 180) return `Walk ${formatDistance(metersToStop)}, then arrive at ${currentStop.poi.name}`;
+  return `Continue straight for ${formatDistance(metersToStop)} toward ${currentStop.poi.name}`;
+}
+
+function geolocationErrorMessage(error: GeolocationPositionError): string {
+  if (error.code === error.PERMISSION_DENIED) return "Standortberechtigung wurde abgelehnt. Aktiviere sie im Browser, um in Walkwise zu navigieren.";
+  if (error.code === error.POSITION_UNAVAILABLE) return "Standort aktuell nicht verfügbar. Prüfe GPS, WLAN oder mobile Daten.";
+  if (error.code === error.TIMEOUT) return "Standortsuche dauert zu lange. Versuche es gleich noch einmal.";
+  return "Standort konnte nicht ermittelt werden.";
 }
 
 function buildShareState(
@@ -1224,6 +1957,12 @@ function poiCardId(id: string): string {
 function selectedCityCenter(city: CitySuggestion | null): [number, number] | null {
   if (!city) return null;
   return [city.location.lat, city.location.lon];
+}
+
+function uniquePois(items: Poi[]): Poi[] {
+  const byId = new Map<string, Poi>();
+  items.forEach((poi) => byId.set(poi.id, poi));
+  return Array.from(byId.values());
 }
 
 function displayNameFromAddress(label: string): string {

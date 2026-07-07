@@ -1,11 +1,52 @@
 export type Poi = {
   id: string;
   name: string;
-  category: string;
+  category: POICategory;
   description: string;
   imageUrl: string;
   location: { lat: number; lon: number };
   priority: number;
+};
+
+export type POICategory =
+  | "museum"
+  | "gallery"
+  | "landmark"
+  | "viewpoint"
+  | "monument"
+  | "memorial"
+  | "castle"
+  | "church"
+  | "square"
+  | "park"
+  | "architecture"
+  | string;
+
+export type ImmersiveInfoCard = {
+  poi: Poi;
+  title: string;
+  category: POICategory;
+  description: string;
+  distanceMeters: number;
+  routeDistanceMeters: number;
+  imageUrl?: string;
+  funFact?: string;
+  shownAt: number;
+};
+
+export type SeenPOI = {
+  id: string;
+  seenAt: number;
+};
+
+export type GuideModeState = {
+  guideModeEnabled: boolean;
+  currentNearbyPOI: ImmersiveInfoCard | null;
+  seenPOIs: SeenPOI[];
+  skippedPOIs: string[];
+  savedPOIs: string[];
+  lastInfoCardShownAt: number;
+  infoCardExpanded: boolean;
 };
 
 export type PoiEnhancement = "open-data" | "llm" | "llm-fallback" | "llm-unauthorized";
